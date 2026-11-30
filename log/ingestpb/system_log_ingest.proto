@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+// SystemLogIngest is the push contract between the log-store sink
+// (hook.LogStoreCore, producer) and a log store (server). The producer owns the
+// wire format; the server implements SystemLogIngestServer.
+package hkjojo.log.ingest.v1;
+
+option go_package = "github.com/hkjojo/go-toolkits/log/v2/ingestpb;ingestpb";
+
+service SystemLogIngest {
+  // Append stores one batch. Status codes the producer acts on:
+  //   OK                  the whole batch is accepted.
+  //   RESOURCE_EXHAUSTED  the server buffer is full; retried with backoff.
+  //   UNAVAILABLE / DEADLINE_EXCEEDED  retried with backoff.
+  //   INVALID_ARGUMENT    the request itself is invalid (no service, larger than
+  //                       MaxRequestBytes); dropped, not retried.
+  // A single invalid record (empty id, zero ts) is dropped by the server; the
+  // rest of the batch is still accepted.
+  rpc Append(AppendRequest) returns (AppendResponse);
+}
+
+message AppendRequest {
+  string service = 1;          // log.fields.service of the producing process
+  string host = 2;             // os.Hostname() of the producing process (K8s pod name)
+  repeated Record records = 3;
+}
+
+message Record {
+  // <host>-<process start unix ms>-<zero-padded sequence>. Unique per entry and
+  // unchanged across retries; the server dedupes on (ts_us, id).
+  string id = 1;
+  int64 ts_us = 2;             // UTC unix microseconds, millisecond precision
+  string level = 3;            // zap level string, not normalized
+  string source = 4;           // the "source" field, hoisted out of the payload
+  string msg = 5;
+  bytes payload = 6;           // JSON object of the remaining fields; empty = none
+}
+
+message AppendResponse {}

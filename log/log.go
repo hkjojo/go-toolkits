@@ -1,6 +1,7 @@
 package log
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,7 +35,12 @@ type Config struct {
 	Kafka         *hook.KafkaConfig       `json:"kafka"`
 	WebHook       []*hook.WebHookConfig   `json:"webhook"`
 	Redis         *hook.RedisStreamConfig `json:"redis"`
-	RotateDay     int                     `json:"rotate_day"`
+	// LogStore pushes entries to a log store over gRPC in batches. Mutually
+	// exclusive with Redis: the two sinks generate different entry ids, so a
+	// process writing both would store every entry twice. Call FlushLogStore
+	// before the process exits.
+	LogStore  *hook.LogStoreConfig `json:"log_store"`
+	RotateDay int                  `json:"rotate_day"`
 	// StdoutBufferSize > 0 buffers stdout writes (bytes) and flushes them at
 	// least every second; error-and-above entries are flushed immediately.
 	// 0 (default) writes every entry straight to stdout. Call FlushStdout
@@ -134,6 +140,9 @@ func New(config *Config, opts ...Option) (*Logger, error) {
 	)
 	if config.Level != "" {
 		lvl = hook.ParseLevel(config.Level)
+	}
+	if config.Redis != nil && config.LogStore != nil {
+		return nil, errors.New("log: redis and log_store sinks are mutually exclusive; configure one of them")
 	}
 
 	if config.Path != "" {
@@ -258,6 +267,14 @@ func New(config *Config, opts ...Option) (*Logger, error) {
 
 	if config.Redis != nil {
 		core, err := hook.NewRedisStreamCore(config.Redis, config.Prefix, config.Fields, encoderConfig)
+		if err != nil {
+			return nil, err
+		}
+		cores = append(cores, core)
+	}
+
+	if config.LogStore != nil {
+		core, err := hook.NewLogStoreCore(config.LogStore, config.Fields)
 		if err != nil {
 			return nil, err
 		}

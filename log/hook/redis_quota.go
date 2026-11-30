@@ -9,8 +9,8 @@ import (
 )
 
 // levelTier groups zap levels into the three independently budgeted classes of
-// the Redis stream hook. Debug shares the info budget; dpanic/panic/fatal share
-// the error budget.
+// the Redis stream hook and the log-store sink. Debug shares the info budget;
+// dpanic/panic/fatal share the error budget.
 type levelTier int
 
 const (
@@ -31,13 +31,16 @@ func tierOf(lvl zapcore.Level) levelTier {
 	}
 }
 
-// dropReason is why the Redis stream hook did not deliver an entry.
+// dropReason is why a sink (Redis stream hook or log-store sink) did not
+// deliver an entry.
 type dropReason int
 
 const (
 	dropRate      dropReason = iota // over the level's token-bucket budget
 	dropQueue                       // async queue full
-	dropXAddError                   // XADD returned an error
+	dropXAddError                   // XADD returned an error (Redis stream hook)
+	dropSendError                   // log-store rejected the batch for good, or the entry can never fit a request (log-store sink)
+	dropOverflow                    // retry buffer full, or still undelivered when FlushLogStore gave up (log-store sink)
 	dropReasonCount
 )
 
@@ -51,21 +54,31 @@ type LevelCounts struct {
 // Total sums all levels.
 func (c LevelCounts) Total() uint64 { return c.Info + c.Warn + c.Error }
 
-// DropCounts is a snapshot of entries the Redis stream hook dropped, by reason
-// and level. Counters are cumulative since process start.
+// DropCounts is a snapshot of entries the sinks dropped, by reason and level.
+// Counters are cumulative since process start.
 type DropCounts struct {
-	Rate      LevelCounts // over the level's budget (qps / warn_qps / error_qps)
+	Rate      LevelCounts // over the level's budget
 	Queue     LevelCounts // async queue full
 	XAddError LevelCounts // XADD failed (MOVED, NOAUTH, OOM, connection errors, ...)
+	SendError LevelCounts // log-store: batch rejected for good (INVALID_ARGUMENT, ...) or entry larger than a request
+	Overflow  LevelCounts // log-store: retry buffer full, or undelivered when FlushLogStore gave up
 }
 
 // Total sums all reasons and levels.
-func (c DropCounts) Total() uint64 { return c.Rate.Total() + c.Queue.Total() + c.XAddError.Total() }
+func (c DropCounts) Total() uint64 {
+	return c.Rate.Total() + c.Queue.Total() + c.XAddError.Total() + c.SendError.Total() + c.Overflow.Total()
+}
 
 type dropCounters [dropReasonCount][tierCount]atomic.Uint64
 
 func (d *dropCounters) add(r dropReason, lvl zapcore.Level) {
 	d[r][tierOf(lvl)].Add(1)
+}
+
+func (d *dropCounters) addN(r dropReason, t levelTier, n uint64) {
+	if n > 0 {
+		d[r][t].Add(n)
+	}
 }
 
 func (d *dropCounters) snapshot() DropCounts {
@@ -76,30 +89,48 @@ func (d *dropCounters) snapshot() DropCounts {
 			Error: d[r][tierError].Load(),
 		}
 	}
-	return DropCounts{Rate: row(dropRate), Queue: row(dropQueue), XAddError: row(dropXAddError)}
+	return DropCounts{
+		Rate:      row(dropRate),
+		Queue:     row(dropQueue),
+		XAddError: row(dropXAddError),
+		SendError: row(dropSendError),
+		Overflow:  row(dropOverflow),
+	}
 }
 
-// processDrops aggregates every RedisStreamCore in the process. A process
-// normally runs one core; the aggregate lets a service export the metric
-// without holding a handle to the core buried inside its logger.
+// processDrops aggregates every RedisStreamCore and LogStoreCore in the
+// process. A process normally runs one sink; the aggregate lets a service
+// export the metric without holding a handle to the core buried inside its
+// logger.
 var processDrops dropCounters
 
-// DropStats returns the process-wide drop counts of all Redis stream hooks.
-// Backs the system_log_dropped_total metric.
+// DropStats returns the process-wide drop counts of all sinks (Redis stream
+// hooks and log-store sinks). Backs the system_log_dropped_total metric.
 func DropStats() DropCounts { return processDrops.snapshot() }
 
-// tokenBucket is a lock-free token bucket refilled lazily from elapsed time.
-// capacity <= 0 means unlimited.
+// tokenBucket is a lock-free token bucket refilled lazily from elapsed time:
+// rate tokens per second, holding at most capacity. rate <= 0 means unlimited.
 type tokenBucket struct {
+	rate       int64
 	capacity   int64
 	tokens     atomic.Int64
 	lastRefill atomic.Int64 // unix nanoseconds
 }
 
+// newTokenBucket holds one second of budget (the Redis stream hook's burst).
 func newTokenBucket(qps int) *tokenBucket {
-	b := &tokenBucket{capacity: int64(qps)}
+	return newBurstTokenBucket(qps, qps)
+}
+
+// newBurstTokenBucket refills qps tokens per second and holds up to capacity,
+// starting full. qps <= 0 means unlimited.
+func newBurstTokenBucket(qps, capacity int) *tokenBucket {
+	b := &tokenBucket{rate: int64(qps), capacity: int64(capacity)}
 	if qps > 0 {
-		b.tokens.Store(int64(qps))
+		if b.capacity < b.rate {
+			b.capacity = b.rate
+		}
+		b.tokens.Store(b.capacity)
 		b.lastRefill.Store(time.Now().UnixNano())
 	}
 	return b
@@ -107,7 +138,7 @@ func newTokenBucket(qps int) *tokenBucket {
 
 // allow consumes one token. Returns true if granted, false if over budget.
 func (b *tokenBucket) allow() bool {
-	if b.capacity <= 0 {
+	if b.rate <= 0 {
 		return true
 	}
 
@@ -115,11 +146,10 @@ func (b *tokenBucket) allow() bool {
 	last := b.lastRefill.Load()
 	elapsed := now - last
 
-	// One second = full budget.
 	if elapsed > 0 {
-		refill := int64(math.Floor(float64(elapsed) * float64(b.capacity) / float64(time.Second)))
+		refill := int64(math.Floor(float64(elapsed) * float64(b.rate) / float64(time.Second)))
 		if refill > 0 && b.lastRefill.CompareAndSwap(last, now) {
-			// Cap at capacity so a long idle window doesn't allow a burst > qps.
+			// Cap at capacity so a long idle window doesn't allow a burst beyond it.
 			if tokens := b.tokens.Add(refill); tokens > b.capacity {
 				b.tokens.Store(b.capacity)
 			}

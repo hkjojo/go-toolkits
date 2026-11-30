@@ -117,3 +117,51 @@ Failure modes:
 - XADD error → entry dropped; stderr reports the first failure and then every 10,000th
 - every drop is counted by reason (`Rate` / `Queue` / `XAddError`) and level: `hook.DropStats()` (process-wide) or `(*RedisStreamCore).DropStats()`
 - oversized payload → replaced with `{"_truncated":true}` (cap via `MaxPayloadBytes`)
+
+## Log Store Sink
+
+`Config.LogStore` (json `log_store`) pushes entries to a log store over gRPC in
+batches, instead of one XADD per entry. The contract is `ingestpb`
+(`SystemLogIngest.Append`); the log store implements
+`ingestpb.SystemLogIngestServer`. `log.redis` and `log.log_store` are mutually
+exclusive — `New` fails if both are set.
+
+```yaml
+log:
+  fields:
+    service: decision-engine   # required: names the producing service
+  log_store:
+    endpoint: log-store-srv:9003
+    # everything below is optional; values shown are the defaults
+    qps: 8192                  # per level class; bucket holds qps × 300 s; < 0 = unlimited
+    queue_length: 65536
+    batch_size: 1024           # a batch closes at batch_size / batch_bytes / flush_ms,
+    batch_bytes: 524288        #   whichever comes first; error and above close it at once
+    flush_ms: 1000
+    send_timeout_ms: 2000      # one request in flight
+    retry_buffer_bytes: 67108864
+    max_payload_bytes: 4096
+```
+
+- **Caller goroutine**: level → token bucket (over budget: dropped, nothing
+  encoded) → queue full? (dropped, nothing encoded) → encode → enqueue. The
+  queued record holds no reference to the logged values.
+- **Payload** keeps the Redis hook's value format: bool 1/0, durations as
+  nanoseconds, times as RFC3339Nano strings, errors as `Error()`, keys sorted.
+- **Sender**: one goroutine, one `Append` in flight. UNAVAILABLE /
+  DEADLINE_EXCEEDED / RESOURCE_EXHAUSTED keep the batch at the head of the retry
+  buffer, retried with backoff 100 ms → 5 s (every retry counted); other errors
+  drop the batch. A full retry buffer drops its oldest batch.
+- **Ids**: `<host>-<process start unix ms>-<12-digit sequence>`, unique per entry
+  and unchanged across retries.
+- **Exit**: call `tlog.FlushLogStore(hook.DefaultLogStoreFlushTimeout)` before the
+  process exits (before `FlushStdout`). Panic and fatal entries are delivered
+  before `Write` returns.
+- **Drops** are counted by reason (`rate` / `queue` / `send_error` / `overflow`)
+  and level in `hook.DropStats()`; `hook.LogStoreSendStats()` gives retries and
+  retry-buffer bytes.
+
+A server should set its gRPC receive limit above `ingestpb.MaxRequestBytes`
+(4 MiB) and answer INVALID_ARGUMENT for larger requests: grpc-go rejects an
+over-limit message with RESOURCE_EXHAUSTED, which the sink would retry. It
+should also permit keepalive pings every 30 s without active streams.
