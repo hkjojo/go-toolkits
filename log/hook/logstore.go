@@ -196,6 +196,7 @@ func NewLogStoreCore(cfg *LogStoreConfig, fields map[string]string) (*LogStoreCo
 		maxRecordBytes: ingestpb.MaxRequestBytes - header,
 		batchBytes:     c.BatchBytes - header,
 		queue:          make(chan queuedRecord, c.QueueLength),
+		kick:           make(chan struct{}, 1),
 		flushCh:        make(chan *flushRequest),
 		stopCh:         make(chan struct{}),
 		stopped:        make(chan struct{}),
@@ -261,6 +262,12 @@ func (c *LogStoreCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	default:
 		s.dropQueueFull(ent, t)
 		return nil
+	}
+	if qb := s.queuedBytes.Add(int64(q.size)); q.urgent || len(s.queue) >= s.cfg.BatchSize || qb >= int64(s.batchBytes) {
+		select {
+		case s.kick <- struct{}{}:
+		default:
+		}
 	}
 	if ent.Level >= zapcore.PanicLevel {
 		return c.Sync()
@@ -433,11 +440,13 @@ type logStoreSink struct {
 	batchBytes     int // BatchBytes minus the request header
 	buckets        [tierCount]*tokenBucket
 
-	queue   chan queuedRecord
-	flushCh chan *flushRequest
-	stopCh  chan struct{}
-	stopped chan struct{}
-	stopOne sync.Once
+	queue       chan queuedRecord
+	queuedBytes atomic.Int64  // bytes in queue, to wake the sender on batch_bytes
+	kick        chan struct{} // wakes the sender before the next tick
+	flushCh     chan *flushRequest
+	stopCh      chan struct{}
+	stopped     chan struct{}
+	stopOne     sync.Once
 
 	conn   *grpc.ClientConn
 	client ingestpb.SystemLogIngestClient
@@ -552,10 +561,9 @@ type logStoreSender struct {
 	flushEvery  time.Duration
 	sendTimeout time.Duration
 
-	batch  []*ingestpb.Record
-	bytes  int
-	tiers  [tierCount]uint64
-	opened time.Time
+	batch []*ingestpb.Record
+	bytes int
+	tiers [tierCount]uint64
 
 	fifo      []*pendingBatch // retry buffer; fifo[0] is sent next
 	fifoBytes int
@@ -572,19 +580,20 @@ func newLogStoreSender(s *logStoreSink) *logStoreSender {
 	}
 }
 
+// run waits on a flush_ms ticker and wakes early only when the caller kicks
+// (batch_size entries or batch_bytes queued, or an error-and-above entry). Waking per entry would
+// make every Write pay a goroutine wake-up.
 func (w *logStoreSender) run() {
 	defer close(w.s.stopped)
-	timer := time.NewTimer(time.Hour)
-	stopTimer(timer)
+	tick := time.NewTicker(w.flushEvery)
+	defer tick.Stop()
+	retry := time.NewTimer(time.Hour)
+	stopTimer(retry)
 	for {
-		now := time.Now()
-		if len(w.batch) > 0 && now.Sub(w.opened) >= w.flushEvery {
-			w.closeBatch()
-		}
-		if len(w.fifo) > 0 && !now.Before(w.retryAt) {
+		if len(w.fifo) > 0 && !time.Now().Before(w.retryAt) {
 			w.sendHead(w.sendTimeout)
-			// Pick up what arrived during the send before sending again, so a
-			// backlog in the retry buffer does not starve the queue.
+			// Pick up full batches that queued during the send before sending
+			// again, so a backlog in the retry buffer does not starve the queue.
 			w.drainQueue()
 			select {
 			case <-w.s.stopCh:
@@ -596,32 +605,25 @@ func (w *logStoreSender) run() {
 			continue
 		}
 
-		wait := time.Duration(-1)
-		if len(w.batch) > 0 {
-			wait = w.opened.Add(w.flushEvery).Sub(now)
-		}
+		var retryC <-chan time.Time
 		if len(w.fifo) > 0 {
-			if d := w.retryAt.Sub(now); wait < 0 || d < wait {
-				wait = d
-			}
-		}
-		var tick <-chan time.Time
-		if wait >= 0 {
-			timer.Reset(wait)
-			tick = timer.C
+			retry.Reset(time.Until(w.retryAt))
+			retryC = retry.C
 		}
 		select {
-		case q := <-w.s.queue:
-			w.add(q)
+		case <-w.s.kick:
 			w.drainQueue()
+		case <-tick.C:
+			w.drainQueue()
+			w.closeBatch()
+		case <-retryC:
 		case r := <-w.s.flushCh:
 			w.flush(r)
-		case <-tick:
 		case <-w.s.stopCh:
-			stopTimer(timer)
+			stopTimer(retry)
 			return
 		}
-		stopTimer(timer)
+		stopTimer(retry)
 	}
 }
 
@@ -639,6 +641,7 @@ func (w *logStoreSender) drainQueue() {
 	for n := len(w.s.queue); n > 0; n-- {
 		select {
 		case q := <-w.s.queue:
+			w.s.queuedBytes.Add(-int64(q.size))
 			w.add(q)
 		default:
 			return
@@ -649,9 +652,6 @@ func (w *logStoreSender) drainQueue() {
 func (w *logStoreSender) add(q queuedRecord) {
 	if len(w.batch) > 0 && w.bytes+q.size > w.s.batchBytes {
 		w.closeBatch()
-	}
-	if len(w.batch) == 0 {
-		w.opened = time.Now()
 	}
 	w.batch = append(w.batch, q.rec)
 	w.bytes += q.size

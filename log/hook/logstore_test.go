@@ -132,14 +132,22 @@ func TestLogStoreBatchTriggers(t *testing.T) {
 			}
 		}
 	})
-	t.Run("linger", func(t *testing.T) {
+	t.Run("flush_ms", func(t *testing.T) {
 		f, addr := startFakeIngest(t)
-		logger := zap.New(newTestLogStoreCore(t, LogStoreConfig{Endpoint: addr, FlushMs: 150}))
+		logger := zap.New(newTestLogStoreCore(t, LogStoreConfig{Endpoint: addr, FlushMs: 300}))
+		time.Sleep(20 * time.Millisecond) // off the first tick
+		logger.Info("a")
+		logger.Info("b")
+		if got := len(f.records()); got != 0 {
+			t.Fatalf("a partial batch went out at once: %d records", got)
+		}
 		start := time.Now()
-		logger.Info("lonely")
-		waitFor(t, 2*time.Second, func() bool { return len(f.records()) == 1 }, "the lingering record")
-		if d := time.Since(start); d < 140*time.Millisecond {
-			t.Fatalf("sent after %s, before flush_ms", d)
+		waitFor(t, 2*time.Second, func() bool { return len(f.records()) == 2 }, "the partial batch")
+		if d := time.Since(start); d > 400*time.Millisecond {
+			t.Fatalf("partial batch waited %s, more than flush_ms", d)
+		}
+		if len(f.requests()) != 1 {
+			t.Fatalf("want one request for the partial batch, got %d", len(f.requests()))
 		}
 	})
 	t.Run("error is sent at once", func(t *testing.T) {
@@ -353,6 +361,21 @@ func TestLogStoreBurstBucket(t *testing.T) {
 	}
 	if !newBurstTokenBucket(-1, 0).allow() {
 		t.Fatal("qps < 0 must be unlimited")
+	}
+
+	// Frequent callers must still get the full rate: the refill remainder is kept.
+	c := newBurstTokenBucket(1000, 1000)
+	for c.allow() {
+	}
+	got := 0
+	start := time.Now()
+	for time.Since(start) < 500*time.Millisecond {
+		if c.allow() {
+			got++
+		}
+	}
+	if got < 480 || got > 520 {
+		t.Fatalf("hammered at 1000/s for 0.5 s admitted %d, want ~500", got)
 	}
 }
 

@@ -148,7 +148,10 @@ func (b *tokenBucket) allow() bool {
 
 	if elapsed > 0 {
 		refill := int64(math.Floor(float64(elapsed) * float64(b.rate) / float64(time.Second)))
-		if refill > 0 && b.lastRefill.CompareAndSwap(last, now) {
+		// Advance the clock by exactly the time those tokens cover, not to now:
+		// with frequent callers the remainder of every refill would otherwise be
+		// lost and the sustained rate would sit a few percent under qps.
+		if refill > 0 && b.lastRefill.CompareAndSwap(last, last+refill*int64(time.Second)/b.rate) {
 			// Cap at capacity so a long idle window doesn't allow a burst beyond it.
 			if tokens := b.tokens.Add(refill); tokens > b.capacity {
 				b.tokens.Store(b.capacity)
