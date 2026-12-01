@@ -147,14 +147,25 @@ func (b *tokenBucket) allow() bool {
 	elapsed := now - last
 
 	if elapsed > 0 {
-		refill := int64(math.Floor(float64(elapsed) * float64(b.rate) / float64(time.Second)))
-		// Advance the clock by exactly the time those tokens cover, not to now:
-		// with frequent callers the remainder of every refill would otherwise be
-		// lost and the sustained rate would sit a few percent under qps.
-		if refill > 0 && b.lastRefill.CompareAndSwap(last, last+refill*int64(time.Second)/b.rate) {
-			// Cap at capacity so a long idle window doesn't allow a burst beyond it.
-			if tokens := b.tokens.Add(refill); tokens > b.capacity {
+		refill := math.Floor(float64(elapsed) * float64(b.rate) / float64(time.Second))
+		switch {
+		case refill >= float64(b.capacity):
+			// Idle long enough to fill the bucket: restart the clock at now.
+			// Advancing it by refill's worth (below) would overflow int64 after a
+			// long idle period and leave the bucket refilling on every call.
+			if b.lastRefill.CompareAndSwap(last, now) {
 				b.tokens.Store(b.capacity)
+			}
+		case refill >= 1:
+			// Advance the clock by exactly the time those tokens cover, not to
+			// now: with frequent callers the remainder of every refill would
+			// otherwise be lost and the sustained rate would sit a few percent
+			// under qps.
+			advance := int64(refill * float64(time.Second) / float64(b.rate))
+			if b.lastRefill.CompareAndSwap(last, last+advance) {
+				if tokens := b.tokens.Add(int64(refill)); tokens > b.capacity {
+					b.tokens.Store(b.capacity)
+				}
 			}
 		}
 	}

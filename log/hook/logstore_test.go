@@ -513,8 +513,10 @@ func TestLogStorePermanentErrorDropsBatch(t *testing.T) {
 
 func TestLogStoreOversizeEntryDropped(t *testing.T) {
 	_, addr := startFakeIngest(t)
-	core := newTestLogStoreCore(t, LogStoreConfig{Endpoint: addr})
-	zap.New(core).Info(strings.Repeat("m", ingestpb.MaxRequestBytes))
+	// Messages are capped, so only a payload allowed past max_payload_bytes can
+	// still outgrow a request.
+	core := newTestLogStoreCore(t, LogStoreConfig{Endpoint: addr, MaxPayloadBytes: 2 * ingestpb.MaxRequestBytes})
+	zap.New(core).Info("m", zap.String("blob", strings.Repeat("x", ingestpb.MaxRequestBytes)))
 	if got := core.DropStats().SendError.Info; got != 1 {
 		t.Fatalf("send_error = %d, want 1", got)
 	}

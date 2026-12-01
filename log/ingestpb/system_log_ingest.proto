@@ -11,9 +11,11 @@ service SystemLogIngest {
   // Append stores one batch. Status codes the producer acts on:
   //   OK                  the whole batch is accepted.
   //   RESOURCE_EXHAUSTED  the server buffer is full; retried with backoff.
-  //   UNAVAILABLE / DEADLINE_EXCEEDED  retried with backoff.
+  //   UNAVAILABLE / DEADLINE_EXCEEDED / ABORTED / CANCELED  retried with backoff.
   //   INVALID_ARGUMENT    the request itself is invalid (no service, larger than
   //                       MaxRequestBytes); dropped, not retried.
+  //   Any other code also drops the batch (counted as send_error), so a server
+  //   must not answer a transient condition with one.
   // A single invalid record (empty id, zero ts) is dropped by the server; the
   // rest of the batch is still accepted.
   rpc Append(AppendRequest) returns (AppendResponse);

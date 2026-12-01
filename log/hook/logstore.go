@@ -5,16 +5,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hkjojo/go-toolkits/log/v2/ingestpb"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
@@ -43,7 +47,8 @@ type LogStoreConfig struct {
 	// flood lasting minutes is held to QPS. Default 8192; < 0 disables it.
 	QPS int `json:"qps"`
 	// BatchSize, BatchBytes and FlushMs close a batch, whichever comes first;
-	// an error-and-above entry closes it at once. Defaults 1024 entries,
+	// an error-and-above entry sends what is queued at once when nothing is
+	// already waiting to be sent. Defaults 1024 entries,
 	// 512 KiB (serialized, at most ingestpb.MaxRequestBytes), 1000 ms.
 	BatchSize  int `json:"batch_size"`
 	BatchBytes int `json:"batch_bytes"`
@@ -52,8 +57,9 @@ type LogStoreConfig struct {
 	// at a time.
 	SendTimeoutMs int `json:"send_timeout_ms"`
 	// RetryBufferBytes caps the batches waiting to be (re)sent while the log
-	// store is unreachable or overloaded; when full the oldest batch is
-	// dropped. Default 64 MiB, at least BatchBytes.
+	// store is unreachable or overloaded, counted as approximate memory
+	// (serialized size plus a per-record overhead); when full the oldest batch
+	// is dropped. Default 64 MiB, at least BatchBytes.
 	RetryBufferBytes int `json:"retry_buffer_bytes"`
 	// MaxPayloadBytes replaces a larger payload with {"_truncated":true}.
 	// Default 4096.
@@ -73,6 +79,19 @@ const (
 
 	logStoreBackoffMin = 100 * time.Millisecond
 	logStoreBackoffMax = 5 * time.Second
+
+	// MaxLogStoreMsgBytes caps a message; a longer one keeps its first
+	// MaxLogStoreMsgBytes bytes (on a UTF-8 boundary) plus logStoreMsgTruncated.
+	// Messages are meant to be short event names; this only bites on text a
+	// framework dumped into the message, and keeps one entry from costing
+	// megabytes in the queue, on the wire and in the log store's buffer.
+	MaxLogStoreMsgBytes  = 4096
+	logStoreMsgTruncated = "…[truncated]"
+
+	// logStoreRecordOverhead approximates the heap a pending record holds beyond
+	// its serialized size (the Record struct, string headers, allocator
+	// rounding), so retry_buffer_bytes bounds memory rather than wire bytes.
+	logStoreRecordOverhead = 192
 
 	// Keepalive pings find a dead connection (peer gone without a RST), which
 	// a deadline alone does not: every retry would reuse the dead connection.
@@ -164,7 +183,7 @@ func NewLogStoreCore(cfg *LogStoreConfig, fields map[string]string) (*LogStoreCo
 		return nil, err
 	}
 	merged := CombineFields(fields, c.Fields)
-	service := merged["service"]
+	service := validUTF8(merged["service"])
 	if service == "" {
 		return nil, errors.New("log store core: fields.service is required (it names the producing service)")
 	}
@@ -174,6 +193,19 @@ func NewLogStoreCore(cfg *LogStoreConfig, fields map[string]string) (*LogStoreCo
 			Time:                logStoreKeepaliveTime,
 			Timeout:             logStoreKeepaliveTimeout,
 			PermitWithoutStream: true,
+		}),
+		// gRPC's default reconnect backoff grows to 120 s: after a log store
+		// restart, producers would keep failing fast for up to two minutes
+		// while their retry buffers fill. Keep it within the sender's own
+		// backoff range.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  logStoreBackoffMin,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   logStoreBackoffMax,
+			},
+			MinConnectTimeout: time.Duration(c.SendTimeoutMs) * time.Millisecond,
 		}),
 	)
 	if err != nil {
@@ -330,13 +362,17 @@ func FlushLogStores(timeout time.Duration) error {
 	for _, s := range sinks {
 		go func(s *logStoreSink) { left <- s.flush(timeout, true) }(s)
 	}
-	total := 0
+	total, unanswered := 0, 0
 	for range sinks {
-		total += <-left
+		if n := <-left; n < 0 {
+			unanswered++ // the sender was stuck past the deadline; its count is unknown
+		} else {
+			total += n
+		}
 	}
-	if total != 0 {
-		fmt.Fprintf(os.Stderr, "[log] log store: %d entries not delivered at exit\n", total)
-		return fmt.Errorf("log store: %d entries not delivered within %s", total, timeout)
+	if total != 0 || unanswered != 0 {
+		fmt.Fprintf(os.Stderr, "[log] log store: %d entries not delivered at exit (%d sinks did not answer)\n", total, unanswered)
+		return fmt.Errorf("log store: %d entries not delivered within %s, %d sinks did not answer", total, timeout, unanswered)
 	}
 	return nil
 }
@@ -391,6 +427,7 @@ var (
 func initProcessID() {
 	idOnce.Do(func() {
 		idHost, _ = os.Hostname()
+		idHost = validUTF8(idHost)
 		if idHost == "" {
 			idHost = "unknown"
 		}
@@ -414,6 +451,29 @@ func nextRecordID() string {
 	}
 	out = append(out, d...)
 	return string(out)
+}
+
+// validUTF8 replaces invalid UTF-8 with U+FFFD, as the payload encoder does.
+// Protobuf refuses to marshal a string field holding invalid UTF-8, which would
+// fail the whole request and drop every entry batched with this one.
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+// capMsg keeps the first MaxLogStoreMsgBytes bytes of a long message, cut on a
+// rune boundary, and marks the cut.
+func capMsg(m string) string {
+	if len(m) <= MaxLogStoreMsgBytes {
+		return m
+	}
+	cut := MaxLogStoreMsgBytes
+	for cut > 0 && !utf8.RuneStart(m[cut]) {
+		cut--
+	}
+	return m[:cut] + logStoreMsgTruncated
 }
 
 // clipMsg keeps stderr reports readable when a message is huge.
@@ -494,8 +554,8 @@ func (s *logStoreSink) encode(ent zapcore.Entry, call, with []zapcore.Field) (q 
 		Id:      nextRecordID(),
 		TsUs:    ent.Time.UnixMilli() * 1000,
 		Level:   ent.Level.String(),
-		Source:  source,
-		Msg:     ent.Message,
+		Source:  validUTF8(source),
+		Msg:     capMsg(validUTF8(ent.Message)),
 		Payload: payload,
 	}
 	n := proto.Size(rec)
@@ -564,6 +624,8 @@ type logStoreSender struct {
 	batch []*ingestpb.Record
 	bytes int
 	tiers [tierCount]uint64
+	// urgentPending: an error-and-above entry joined the batch being built.
+	urgentPending bool
 
 	fifo      []*pendingBatch // retry buffer; fifo[0] is sent next
 	fifoBytes int
@@ -636,8 +698,16 @@ func stopTimer(t *time.Timer) {
 	}
 }
 
-// drainQueue takes what is queued right now without waiting.
+// drainQueue takes what is queued right now without waiting. An error-and-above
+// entry closes the batch once, after the drain, so errors that queued together
+// share a request; and only when nothing is waiting to be sent — while a batch
+// is in flight or backing off, closing early would not deliver anything sooner.
 func (w *logStoreSender) drainQueue() {
+	defer func() {
+		if w.urgentPending && len(w.fifo) == 0 {
+			w.closeBatch()
+		}
+	}()
 	for n := len(w.s.queue); n > 0; n-- {
 		select {
 		case q := <-w.s.queue:
@@ -656,7 +726,10 @@ func (w *logStoreSender) add(q queuedRecord) {
 	w.batch = append(w.batch, q.rec)
 	w.bytes += q.size
 	w.tiers[q.tier]++
-	if q.urgent || len(w.batch) >= w.s.cfg.BatchSize || w.bytes >= w.s.batchBytes {
+	if q.urgent {
+		w.urgentPending = true
+	}
+	if len(w.batch) >= w.s.cfg.BatchSize || w.bytes >= w.s.batchBytes {
 		w.closeBatch()
 	}
 }
@@ -667,16 +740,28 @@ func (w *logStoreSender) closeBatch() {
 	if len(w.batch) == 0 {
 		return
 	}
+	// A full batch hands its slice over; a partial one (closed by flush_ms or
+	// an error) hands over an exact-size copy and keeps the builder, so small
+	// batches waiting in the retry buffer do not each pin a batch_size array.
+	recs := w.batch
+	if len(w.batch) < cap(w.batch) {
+		recs = make([]*ingestpb.Record, len(w.batch))
+		copy(recs, w.batch)
+		clear(w.batch)
+		w.batch = w.batch[:0]
+	} else {
+		w.batch = make([]*ingestpb.Record, 0, w.s.cfg.BatchSize)
+	}
 	b := &pendingBatch{
-		req:   &ingestpb.AppendRequest{Service: w.s.service, Host: w.s.host, Records: w.batch},
-		bytes: w.bytes,
+		req:   &ingestpb.AppendRequest{Service: w.s.service, Host: w.s.host, Records: recs},
+		bytes: w.bytes + len(recs)*logStoreRecordOverhead,
 		tiers: w.tiers,
 	}
 	w.fifo = append(w.fifo, b)
 	w.fifoBytes += b.bytes
-	w.batch = make([]*ingestpb.Record, 0, w.s.cfg.BatchSize)
 	w.bytes = 0
 	w.tiers = [tierCount]uint64{}
+	w.urgentPending = false
 
 	for w.fifoBytes > w.s.cfg.RetryBufferBytes && len(w.fifo) > 1 {
 		old := w.popHead()
@@ -725,7 +810,8 @@ func (w *logStoreSender) sendHead(timeout time.Duration) {
 		case w.backoff < logStoreBackoffMax:
 			w.backoff = min(2*w.backoff, logStoreBackoffMax)
 		}
-		w.retryAt = time.Now().Add(w.backoff)
+		// ±20% so producers do not retry in lockstep after a log store restart.
+		w.retryAt = time.Now().Add(w.backoff - w.backoff/5 + time.Duration(rand.Int64N(int64(w.backoff)*2/5+1)))
 		if n, ok := logStoreSendErrReport.hit(); ok {
 			fmt.Fprintf(os.Stderr, "[log] log store append failed, will retry in %s (retry_buffer_bytes=%d failures_total=%d): %v\n",
 				w.backoff, w.fifoBytes, n, err)
@@ -764,7 +850,13 @@ func (w *logStoreSender) flush(r *flushRequest) {
 		}
 		// First attempt right away even if backing off: the caller is waiting.
 		if tried && now.Before(w.retryAt) {
-			time.Sleep(min(w.retryAt.Sub(now), r.deadline.Sub(now)))
+			t := time.NewTimer(min(w.retryAt.Sub(now), r.deadline.Sub(now)))
+			select {
+			case <-t.C:
+			case <-w.s.stopCh:
+				t.Stop()
+				r.deadline = now // stop waiting; count what is left below
+			}
 			continue
 		}
 		tried = true
