@@ -148,10 +148,18 @@ log:
   queued record holds no reference to the logged values.
 - **Payload** keeps the Redis hook's value format: bool 1/0, durations as
   nanoseconds, times as RFC3339Nano strings, errors as `Error()`, keys sorted.
-- **Sender**: one goroutine, one `Append` in flight. UNAVAILABLE /
-  DEADLINE_EXCEEDED / RESOURCE_EXHAUSTED keep the batch at the head of the retry
-  buffer, retried with backoff 100 ms → 5 s (every retry counted); other errors
-  drop the batch. A full retry buffer drops its oldest batch.
+- **Message** is capped at `hook.MaxLogStoreMsgBytes` (4096) bytes, cut on a rune
+  boundary and marked `…[truncated]`; invalid UTF-8 in the message, source,
+  service or host becomes U+FFFD (protobuf would otherwise reject the whole
+  request).
+- **Sender**: one goroutine, one `Append` in flight. An error-and-above entry
+  sends what is queued at once when nothing is already waiting to be sent, so
+  errors that queue together share a request. UNAVAILABLE / DEADLINE_EXCEEDED /
+  RESOURCE_EXHAUSTED / ABORTED / CANCELED keep the batch at the head of the
+  retry buffer, retried with backoff 100 ms → 5 s ±20% (every retry counted);
+  other errors drop the batch. The connection's reconnect backoff is held to the
+  same range. The retry buffer counts approximate memory (serialized size plus a
+  per-record overhead); when full it drops its oldest batch.
 - **Ids**: `<host>-<process start unix ms>-<12-digit sequence>`, unique per entry
   and unchanged across retries.
 - **Exit**: call `tlog.FlushLogStore(hook.DefaultLogStoreFlushTimeout)` before the
