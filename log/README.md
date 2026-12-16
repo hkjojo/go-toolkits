@@ -60,6 +60,29 @@ immediately. Call `tlog.FlushStdout()` before the process exits, including
 `os.Exit` paths — it flushes every buffer `New` created, however the logger was
 wrapped afterwards. Default 0 writes each entry straight to stdout.
 
+### Async pipeline
+
+`Config.Async` (json `async`) routes stdout and the log-store sink through one
+background goroutine (`hook.PipelineCore`). The caller checks the levels, the
+sink budget and the queue, encodes the fields once into the system_log payload
+and enqueues the bytes: no lock, no write. The background goroutine writes the
+stdout line — the header (level, time, caller, msg) exactly as the json /
+console encoder writes it, then the payload as the field part — and hands the
+same bytes to the sink.
+
+- **Field part**: keys sorted, duplicates resolved (last wins), configured
+  `fields` included, `source` first; bools as 1 / 0, durations in nanoseconds,
+  errors as their text. Only the json and console formats are supported.
+- **Levels**: stdout follows `level`, the sink its own `log_store.level`.
+- **Queue**: `async_queue_length` entries (default 32768). From 90% full info
+  and warn are dropped; a full queue drops errors too. Drops are counted per
+  level in `tlog.StdoutDropStats()` and, for the sink, as `queue`.
+- **Writes**: when `stdout_buffer_size` bytes are pending (0: 256 KiB), every
+  second, after an error-and-above entry, and on flush; error lines are no
+  longer written before the call returns. Panic and fatal entries are written
+  out before `Write` returns. `FlushStdout` / `FlushLogStore` drain the
+  pipeline first.
+
 `Mode` selects the server topology: `""` / `"single"` (default) or `"cluster"`.
 Cluster mode builds a cluster client even from a single seed (e.g. an ElastiCache
 configuration endpoint) and accepts a comma-separated seed list in `Addr`; `DB` must

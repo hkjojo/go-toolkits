@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hkjojo/go-toolkits/log/v2/hook"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -36,11 +37,11 @@ func newStdoutBuffer(size int) *zapcore.BufferedWriteSyncer {
 // how the logger has been wrapped since, and is a no-op when no buffer exists.
 // The buffers keep working afterwards.
 func FlushStdout() error {
+	first := hook.DrainPipelines(hook.DefaultLogStoreFlushTimeout)
 	stdoutBuffers.mu.Lock()
 	list := append([]*zapcore.BufferedWriteSyncer(nil), stdoutBuffers.list...)
 	stdoutBuffers.mu.Unlock()
 
-	var first error
 	for _, ws := range list {
 		if err := ws.Sync(); err != nil && first == nil {
 			first = err
@@ -84,3 +85,8 @@ func (c syncOnErrorCore) Write(ent zapcore.Entry, fields []zapcore.Field) error 
 	}
 	return nil
 }
+
+// StdoutDropStats returns the stdout entries the Async pipeline dropped
+// because its queue was full, by level, since process start. Backs the
+// log_stdout_dropped_total metric; always zero without Async.
+func StdoutDropStats() hook.LevelCounts { return hook.StdoutDropStats() }

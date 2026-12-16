@@ -282,24 +282,11 @@ func (c *LogStoreCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	}
 	q, fits := s.encode(ent, fields, c.with)
 	if !fits {
-		s.recordDrop(dropSendError, t, 1)
-		if n, ok := logStoreOversizeReport.hit(); ok {
-			fmt.Fprintf(os.Stderr, "[log] log store: entry larger than a request (%d bytes), dropped (level=%s msg=%q dropped_total=%d)\n",
-				ingestpb.MaxRequestBytes, ent.Level, clipMsg(ent.Message), n)
-		}
+		s.dropOversize(ent, t)
 		return nil
 	}
-	select {
-	case s.queue <- q:
-	default:
-		s.dropQueueFull(ent, t)
+	if !s.enqueue(ent, t, q) {
 		return nil
-	}
-	if qb := s.queuedBytes.Add(int64(q.size)); q.urgent || len(s.queue) >= s.cfg.BatchSize || qb >= int64(s.batchBytes) {
-		select {
-		case s.kick <- struct{}{}:
-		default:
-		}
 	}
 	if ent.Level >= zapcore.PanicLevel {
 		return c.Sync()
@@ -357,6 +344,12 @@ func LogStoreSendStats() LogStoreStats {
 // including os.Exit paths. Entries still undelivered at the deadline are
 // dropped and counted as overflow; the sinks keep working afterwards.
 func FlushLogStores(timeout time.Duration) error {
+	// Async pipelines hand records to their sink; move what they hold first.
+	start := time.Now()
+	_ = DrainPipelines(timeout)
+	if timeout -= time.Since(start); timeout < 0 {
+		timeout = 0
+	}
 	sinks := logStoreSinkList()
 	left := make(chan int, len(sinks))
 	for _, s := range sinks {
@@ -533,23 +526,28 @@ func (s *logStoreSink) dropQueueFull(ent zapcore.Entry, t levelTier) {
 // would not fit in any request.
 func (s *logStoreSink) encode(ent zapcore.Entry, call, with []zapcore.Field) (q queuedRecord, fits bool) {
 	sc := encodeScratchPool.Get().(*encodeScratch)
-	fs, source := mergeFields(sc, call, with, s.conf, s.filters)
-	buf, ok := appendPayload(sc.buf[:0], fs)
-	var payload []byte
+	buf, source, ok := encodePayload(sc, call, with, s.conf, s.filters)
+	q, fits = s.record(ent, source, s.sinkPayload(buf, ok))
+	sc.release(buf)
+	return q, fits
+}
+
+// sinkPayload is what a record carries for an encoded payload: the encode
+// error / truncation markers, or a copy the record owns.
+func (s *logStoreSink) sinkPayload(buf []byte, ok bool) []byte {
 	switch {
 	case !ok:
-		payload = encodedEncodeError
+		return encodedEncodeError
 	case len(buf) > s.cfg.MaxPayloadBytes:
-		payload = encodedTruncated
+		return encodedTruncated
 	default:
-		payload = bytes.Clone(buf)
+		return bytes.Clone(buf)
 	}
-	clear(sc.fields) // drop references to the caller's values before pooling
-	if cap(buf) <= 64<<10 {
-		sc.buf = buf[:0]
-		encodeScratchPool.Put(sc)
-	}
+}
 
+// record wraps an encoded payload. fits=false: the record would not fit in
+// any request.
+func (s *logStoreSink) record(ent zapcore.Entry, source string, payload []byte) (q queuedRecord, fits bool) {
 	rec := &ingestpb.Record{
 		Id:      nextRecordID(),
 		TsUs:    ent.Time.UnixMilli() * 1000,
@@ -564,6 +562,32 @@ func (s *logStoreSink) encode(ent zapcore.Entry, call, with []zapcore.Field) (q 
 		return queuedRecord{}, false
 	}
 	return queuedRecord{rec: rec, size: size, tier: tierOf(ent.Level), urgent: ent.Level >= zapcore.ErrorLevel}, true
+}
+
+// enqueue hands a record to the sender without blocking; false = queue full,
+// dropped and counted.
+func (s *logStoreSink) enqueue(ent zapcore.Entry, t levelTier, q queuedRecord) bool {
+	select {
+	case s.queue <- q:
+	default:
+		s.dropQueueFull(ent, t)
+		return false
+	}
+	if qb := s.queuedBytes.Add(int64(q.size)); q.urgent || len(s.queue) >= s.cfg.BatchSize || qb >= int64(s.batchBytes) {
+		select {
+		case s.kick <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (s *logStoreSink) dropOversize(ent zapcore.Entry, t levelTier) {
+	s.recordDrop(dropSendError, t, 1)
+	if n, ok := logStoreOversizeReport.hit(); ok {
+		fmt.Fprintf(os.Stderr, "[log] log store: entry larger than a request (%d bytes), dropped (level=%s msg=%q dropped_total=%d)\n",
+			ingestpb.MaxRequestBytes, ent.Level, clipMsg(ent.Message), n)
+	}
 }
 
 type flushRequest struct {
