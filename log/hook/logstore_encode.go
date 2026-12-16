@@ -27,6 +27,29 @@ var (
 	encodedEncodeError = []byte(`{"_encode_error":true}`)
 )
 
+// insertionSortMax is the field count up to which mergeFields sorts
+// pointers by insertion.
+const insertionSortMax = 16
+
+// encodePayload merges and sorts the fields and writes the payload JSON into
+// sc.buf. The result aliases sc.buf; references to the caller's values are
+// cleared from sc before it returns.
+func encodePayload(sc *encodeScratch, call, with, conf []zapcore.Field, filters map[string]bool) (buf []byte, source string, ok bool) {
+	fs, source := mergeFields(sc, call, with, conf, filters)
+	buf, ok = appendPayload(sc.buf[:0], fs)
+	clear(sc.fields)
+	return buf, source, ok
+}
+
+// release returns sc to the pool, keeping buf's backing array unless it grew
+// large.
+func (sc *encodeScratch) release(buf []byte) {
+	if cap(buf) <= 64<<10 {
+		sc.buf = buf[:0]
+		encodeScratchPool.Put(sc)
+	}
+}
+
 // encodeScratch is the per-call working set, pooled so a steady log stream does
 // not allocate beyond the record it hands to the queue.
 type encodeScratch struct {
@@ -43,12 +66,53 @@ var encodeScratchPool = sync.Pool{New: func() any {
 // keys removed), drops zap.Skip fields and returns the survivors sorted by key
 // together with the hoisted "source" value. The result aliases s.fields.
 func mergeFields(s *encodeScratch, call, with, conf []zapcore.Field, filters map[string]bool) ([]zapcore.Field, string) {
+	n := len(call) + len(with) + len(conf)
+	if n > insertionSortMax {
+		return mergeFieldsLarge(s, call, with, conf, filters)
+	}
+	// A log call rarely carries more than a dozen fields. Sort pointers held on
+	// the stack, by insertion (stable: within one key the insertion order =
+	// precedence survives, so the last of each run wins), and copy each
+	// surviving field once: swapping the fields themselves costs a GC write
+	// barrier per pointer word while a cycle is marking.
+	var ps [insertionSortMax]*zapcore.Field
+	k := 0
+	for _, list := range [3][]zapcore.Field{call, with, conf} {
+		for i := range list {
+			ps[k] = &list[i]
+			k++
+		}
+	}
+	for i := 1; i < k; i++ {
+		for j := i; j > 0 && ps[j].Key < ps[j-1].Key; j-- {
+			ps[j], ps[j-1] = ps[j-1], ps[j]
+		}
+	}
+	out := s.fields[:0]
+	source := ""
+	for i := 0; i < k; i++ {
+		if i+1 < k && ps[i+1].Key == ps[i].Key {
+			continue
+		}
+		f := ps[i]
+		if f.Type == zapcore.SkipType || (len(filters) != 0 && filters[f.Key]) {
+			continue
+		}
+		if f.Key == "source" {
+			source = fieldString(*f)
+			continue
+		}
+		out = append(out, *f)
+	}
+	s.fields = out
+	return out, source
+}
+
+func mergeFieldsLarge(s *encodeScratch, call, with, conf []zapcore.Field, filters map[string]bool) ([]zapcore.Field, string) {
 	fs := s.fields[:0]
 	fs = append(fs, call...)
 	fs = append(fs, with...)
 	fs = append(fs, conf...)
-	// Stable: within one key the insertion order (= precedence) survives, so the
-	// last element of each run is the winner.
 	slices.SortStableFunc(fs, func(a, b zapcore.Field) int { return strings.Compare(a.Key, b.Key) })
 
 	out := fs[:0]

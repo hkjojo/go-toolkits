@@ -46,6 +46,20 @@ type Config struct {
 	// 0 (default) writes every entry straight to stdout. Call FlushStdout
 	// before the process exits.
 	StdoutBufferSize int `json:"stdout_buffer_size"`
+	// Async routes stdout and the log-store sink through one background
+	// goroutine (hook.PipelineCore): the caller only checks levels and budget,
+	// freezes and enqueues; the fields are encoded once, in the system_log
+	// payload format, for both outputs. The stdout header (level, time,
+	// caller, msg) is unchanged; the field part takes the payload's form
+	// (keys sorted, configured fields included, bools as 1/0, durations in
+	// nanoseconds, errors as text). When the queue is at 90% info and warn are
+	// dropped, a full queue drops errors too (StdoutDropStats). Supports the
+	// json and console formats. StdoutBufferSize is the write-out threshold
+	// (0: 256 KiB).
+	Async bool `json:"async"`
+	// AsyncQueueLength bounds the entries waiting for the Async goroutine
+	// (0: 32768).
+	AsyncQueueLength int `json:"async_queue_length"`
 }
 
 func (c *Config) Metric() *Config {
@@ -187,8 +201,16 @@ func New(config *Config, opts ...Option) (*Logger, error) {
 		}
 	}
 
+	if config.Async {
+		switch strings.ToLower(config.Format) {
+		case "json", "console", "":
+		default:
+			return nil, fmt.Errorf("log: async supports the json and console formats, not %q", config.Format)
+		}
+	}
+
 	var stdoutBuffered bool
-	if !config.DisableStdout {
+	if !config.DisableStdout && !config.Async {
 		if config.StdoutBufferSize > 0 {
 			hooks = append(hooks, newStdoutBuffer(config.StdoutBufferSize))
 			stdoutBuffered = true
@@ -243,15 +265,19 @@ func New(config *Config, opts ...Option) (*Logger, error) {
 	}
 
 	var cores []zapcore.Core
-	var ioCore zapcore.Core = zapcore.NewCore(
-		ecoder,
-		zapcore.NewMultiWriteSyncer(hooks...),
-		lvl,
-	)
-	if stdoutBuffered {
-		ioCore = syncOnErrorCore{Core: ioCore}
+	// Async: stdout goes through the pipeline, so the io core only serves file
+	// outputs, and only exists when there are some.
+	if !config.Async || len(hooks) > 0 {
+		var ioCore zapcore.Core = zapcore.NewCore(
+			ecoder,
+			zapcore.NewMultiWriteSyncer(hooks...),
+			lvl,
+		)
+		if stdoutBuffered {
+			ioCore = syncOnErrorCore{Core: ioCore}
+		}
+		cores = append(cores, ioCore)
 	}
-	cores = append(cores, ioCore)
 
 	for _, cfg := range config.WebHook {
 		cores = append(cores, hook.NewWebHookCore(cfg, encoderConfig))
@@ -273,8 +299,33 @@ func New(config *Config, opts ...Option) (*Logger, error) {
 		cores = append(cores, core)
 	}
 
+	var logStore *hook.LogStoreCore
 	if config.LogStore != nil {
 		core, err := hook.NewLogStoreCore(config.LogStore, config.Fields)
+		if err != nil {
+			return nil, err
+		}
+		if config.Async {
+			logStore = core // the pipeline feeds it; not teed
+		} else {
+			cores = append(cores, core)
+		}
+	}
+
+	if config.Async && (!config.DisableStdout || logStore != nil) {
+		pc := hook.PipelineConfig{
+			StdoutLevel: lvl,
+			Header:      ecoder,
+			Console:     strings.ToLower(config.Format) != "json",
+			BufferSize:  config.StdoutBufferSize,
+			QueueLength: config.AsyncQueueLength,
+			Sink:        logStore,
+			Fields:      config.Fields,
+		}
+		if !config.DisableStdout {
+			pc.Stdout = os.Stdout
+		}
+		core, err := hook.NewPipelineCore(pc)
 		if err != nil {
 			return nil, err
 		}

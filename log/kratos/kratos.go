@@ -2,6 +2,7 @@ package kratos
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/go-kratos/kratos/v2/log"
 	"go.uber.org/zap"
@@ -40,6 +41,14 @@ func NewZapLog(cfg *tklog.Config, opts ...tklog.Option) (log.Logger, error) {
 }
 
 var _ log.Logger = (*logger)(nil)
+
+// maxPooledFields caps the field slices kept in fieldSlicePool.
+const maxPooledFields = 64
+
+var fieldSlicePool = sync.Pool{New: func() any {
+	s := make([]zap.Field, 0, 16)
+	return &s
+}}
 
 // Log impl kratos log, supporting both call patterns:
 //   - Odd-length kvs (hkjojo Helper): tail-position msgkey-typed value carries
@@ -94,29 +103,50 @@ func (l *logger) Log(level log.Level, kvs ...interface{}) error {
 		}
 	}
 
-	data := make([]zap.Field, 0, len(kvs)/2)
-	for i := 0; i < len(kvs); i += 2 {
+	l.write(level, string(msg), kvs, nil)
+	return nil
+}
+
+// write converts the key-value pairs (kvs, then extra; both even-length) and
+// logs them at level.
+func (l *logger) write(level log.Level, msg string, kvs, extra []interface{}) {
+	// The field slice is pooled: no core keeps it past Write (the io and
+	// log-store cores encode before returning, BaseCore copies into a map,
+	// the async pipeline freezes a copy), so it goes back once l.X returns.
+	dp := fieldSlicePool.Get().(*[]zap.Field)
+	data := appendPairs((*dp)[:0], kvs)
+	data = appendPairs(data, extra)
+	defer func() {
+		clear(data)
+		if cap(data) <= maxPooledFields {
+			*dp = data[:0]
+			fieldSlicePool.Put(dp)
+		}
+	}()
+
+	switch level {
+	case log.LevelDebug:
+		l.Debug(msg, data...)
+	case log.LevelInfo:
+		l.Info(msg, data...)
+	case log.LevelWarn:
+		l.Warn(msg, data...)
+	case log.LevelError:
+		l.Error(msg, data...)
+	case log.LevelFatal:
+		l.Fatal(msg, data...)
+	}
+}
+
+func appendPairs(data []zap.Field, kvs []interface{}) []zap.Field {
+	for i := 0; i+1 < len(kvs); i += 2 {
 		key, ok := kvs[i].(string)
 		if !ok {
 			key = fmt.Sprint(kvs[i])
 		}
 		data = append(data, zap.Any(key, kvs[i+1]))
 	}
-
-	m := string(msg)
-	switch level {
-	case log.LevelDebug:
-		l.Debug(m, data...)
-	case log.LevelInfo:
-		l.Info(m, data...)
-	case log.LevelWarn:
-		l.Warn(m, data...)
-	case log.LevelError:
-		l.Error(m, data...)
-	case log.LevelFatal:
-		l.Fatal(m, data...)
-	}
-	return nil
+	return data
 }
 
 func zapLevel(level log.Level) (zapcore.Level, bool) {
